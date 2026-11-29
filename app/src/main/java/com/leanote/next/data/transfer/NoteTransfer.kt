@@ -57,6 +57,8 @@ import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
+typealias TransferProgress = (current: Int, total: Int) -> Unit
+
 enum class ExportFormat(val label: String, val extension: String) {
     MARKDOWN("Markdown", "md"),
     HTML("HTML", "html"),
@@ -87,8 +89,10 @@ class NoteTransfer @Inject constructor(
         notes: List<NoteEntity>,
         targetDir: Uri,
         format: ExportFormat,
+        progress: TransferProgress = { _, _ -> },
     ): Int = withContext(Dispatchers.IO) {
         if (notes.isEmpty()) return@withContext 0
+        progress(0, notes.size)
         var exported = 0
         try {
             val usedNames = existingDisplayNames(targetDir)
@@ -102,6 +106,7 @@ class NoteTransfer @Inject constructor(
                     if (writeTextDocument(targetDir, "application/xml", name, buildEnex(notes))) {
                         exported = notes.size
                     }
+                    progress(exported, notes.size)
                 }
 
                 ExportFormat.LEANOTE -> {
@@ -113,9 +118,10 @@ class NoteTransfer @Inject constructor(
                     if (writeTextDocument(targetDir, "application/json", name, buildLeanoteExport(notes))) {
                         exported = notes.size
                     }
+                    progress(exported, notes.size)
                 }
 
-                ExportFormat.MARKDOWN, ExportFormat.HTML -> notes.forEach { note ->
+                ExportFormat.MARKDOWN, ExportFormat.HTML -> notes.forEachIndexed { index, note ->
                     try {
                         // Markdown 导出保留源文；富文本始终使用完整 HTML，避免把 HTML 塞进 .md。
                         val asHtml = format == ExportFormat.HTML || !note.isMarkdown
@@ -129,6 +135,7 @@ class NoteTransfer @Inject constructor(
                     } catch (_: Exception) {
                         // 单篇失败不影响其他笔记，调用方可根据返回数量判断是否有遗漏。
                     }
+                    progress(index + 1, notes.size)
                 }
             }
         } catch (e: CancellationException) {
@@ -139,9 +146,14 @@ class NoteTransfer @Inject constructor(
         exported
     }
 
-    suspend fun importFiles(uris: List<Uri>, notebookServerId: String): Pair<Int, String> =
+    suspend fun importFiles(
+        uris: List<Uri>,
+        notebookServerId: String,
+        progress: TransferProgress = { _, _ -> },
+    ): Pair<Int, String> =
         withContext(Dispatchers.IO) {
             if (uris.isEmpty()) return@withContext 0 to "未选择文件"
+            progress(0, uris.size)
             val account = accountStore.current() ?: return@withContext 0 to "请先登录账户"
             val targetNotebook = notebookServerId.ifBlank {
                 notebookDao.getAll(account.id)
@@ -153,12 +165,12 @@ class NoteTransfer @Inject constructor(
 
             var imported = 0
             val errors = mutableListOf<String>()
-            uris.forEach { uri ->
+            uris.forEachIndexed { index, uri ->
                 val displayName = displayName(uri) ?: "未命名文件"
                 val extension = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
                 if (extension !in SUPPORTED_IMPORT_EXTENSIONS) {
                     errors.add("$displayName：不支持的文件格式")
-                    return@forEach
+                    return@forEachIndexed
                 }
                 try {
                     val text = readText(uri)
@@ -227,17 +239,22 @@ class NoteTransfer @Inject constructor(
                 } catch (e: Exception) {
                     errors.add("$displayName：${e.readableMessage("读取或解析失败")}")
                 }
+                progress(index + 1, uris.size)
             }
             imported to summarizeErrors(errors)
         }
 
-    suspend fun backup(target: Uri): Int = withContext(Dispatchers.IO) {
+    suspend fun backup(
+        target: Uri,
+        progress: TransferProgress = { _, _ -> },
+    ): Int = withContext(Dispatchers.IO) {
         val account = accountStore.current() ?: return@withContext 0
         try {
             val notes = noteDao.observeAll(account.id).first()
             val notebooks = notebookDao.getAll(account.id)
             val settings = settingsStore.settings.first()
             val images = collectImages(notes)
+            progress(0, images.size)
             val meta = BackupMetaDto(
                 accountId = account.id,
                 createdAt = System.currentTimeMillis(),
@@ -253,10 +270,11 @@ class NoteTransfer @Inject constructor(
                         json.encodeToString(notebooks.map { it.toBackupDto() }),
                     )
                     zip.writeTextEntry("settings.json", json.encodeToString(settings.toBackupDto()))
-                    images.forEach { image ->
+                    images.forEachIndexed { index, image ->
                         zip.putNextEntry(ZipEntry(image.metadata.entryName))
                         image.source.inputStream().use { input -> input.copyTo(zip) }
                         zip.closeEntry()
+                        progress(index + 1, images.size)
                     }
                 }
             }
@@ -268,7 +286,10 @@ class NoteTransfer @Inject constructor(
         }
     }
 
-    suspend fun restore(source: Uri): Pair<Int, String> = withContext(Dispatchers.IO) {
+    suspend fun restore(
+        source: Uri,
+        progress: TransferProgress = { _, _ -> },
+    ): Pair<Int, String> = withContext(Dispatchers.IO) {
         val account = accountStore.current() ?: return@withContext 0 to "请先登录账户"
         var noteDtos: List<NoteBackupDto>? = null
         var notebookDtos: List<NotebookBackupDto> = emptyList()
@@ -345,6 +366,7 @@ class NoteTransfer @Inject constructor(
 
         var restored = 0
         val noteIdMap = mutableMapOf<Long, Long>()
+        progress(0, notesToRestore.size)
         notesToRestore.forEach { dto ->
             try {
                 val existing = if (dto.serverId.isNotBlank()) {
@@ -361,6 +383,7 @@ class NoteTransfer @Inject constructor(
                 }
                 if (dto.localId > 0) noteIdMap[dto.localId] = localId
                 restored++
+                progress(restored, notesToRestore.size)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

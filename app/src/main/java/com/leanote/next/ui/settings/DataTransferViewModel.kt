@@ -29,6 +29,14 @@ class DataTransferViewModel @Inject constructor(
     private val _status = MutableStateFlow("")
     val status = _status.asStateFlow()
 
+    private val _progress = MutableStateFlow(0 to 0)
+    val progress = _progress.asStateFlow()
+
+    private fun onProgress(current: Int, total: Int) {
+        _progress.value = current to total
+        _status.value = "已处理 $current / $total"
+    }
+
     private val _format = MutableStateFlow(ExportFormat.MARKDOWN)
     val format = _format.asStateFlow()
 
@@ -41,7 +49,7 @@ class DataTransferViewModel @Inject constructor(
     fun backup(target: Uri) = runOperation("正在备份笔记、设置与图片…") {
         val account = accountStore.current() ?: throw IllegalStateException("请先登录账户")
         val expected = noteDao.observeAll(account.id).first().size
-        val count = noteTransfer.backup(target)
+        val count = noteTransfer.backup(target, ::onProgress)
         if (expected > 0 && count == 0) {
             "备份失败，请检查目标文件是否可写"
         } else {
@@ -50,7 +58,7 @@ class DataTransferViewModel @Inject constructor(
     }
 
     fun restore(source: Uri) = runOperation("正在从备份恢复…") {
-        val (count, error) = noteTransfer.restore(source)
+        val (count, error) = noteTransfer.restore(source, ::onProgress)
         if (error.isBlank()) {
             "恢复完成，共 $count 篇笔记"
         } else {
@@ -59,7 +67,7 @@ class DataTransferViewModel @Inject constructor(
     }
 
     fun importFiles(uris: List<Uri>) = runOperation("正在导入所选文件…") {
-        val (count, error) = noteTransfer.importFiles(uris, "")
+        val (count, error) = noteTransfer.importFiles(uris, "", ::onProgress)
         if (error.isBlank()) {
             "导入完成，共 $count 篇笔记"
         } else {
@@ -74,7 +82,7 @@ class DataTransferViewModel @Inject constructor(
             "没有可导出的笔记"
         } else {
             val selectedFormat = _format.value
-            val count = noteTransfer.exportNotes(notes, targetDir, selectedFormat)
+            val count = noteTransfer.exportNotes(notes, targetDir, selectedFormat, ::onProgress)
             if (count == notes.size) {
                 "导出完成，共 $count 篇笔记（${selectedFormat.label}）"
             } else {
@@ -97,6 +105,7 @@ class DataTransferViewModel @Inject constructor(
             } finally {
                 _busy.value = false
                 _status.value = ""
+                _progress.value = 0 to 0
             }
             messages.emit(result)
         }
